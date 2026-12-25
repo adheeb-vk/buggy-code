@@ -6,7 +6,9 @@ import argparse
 import logging
 from pathlib import Path
 
+import serial
 from dashboard.app import create_app
+from werkzeug.serving import make_server
 from services.alcohol_service import AlcoholConfig, AlcoholService
 from services.camera_drowsiness import CameraDrowsinessService, DrowsinessConfig
 from services.esp32_link import Esp32Link
@@ -34,6 +36,17 @@ def main() -> None:
     parser.add_argument("--esp32-port", default="/dev/ttyACM0", help="ESP32-S3 USB serial device")
     parser.add_argument("--gps-port", default="/dev/ttyAMA0", help="SIM808 UART device")
     parser.add_argument("--gps-baudrate", type=int, default=115200, help="SIM808 UART baud rate")
+    gps_mode = parser.add_mutually_exclusive_group()
+    gps_mode.add_argument(
+        "--mock-gps",
+        action="store_true",
+        help="use the synthetic GPS track while other sources remain real",
+    )
+    gps_mode.add_argument(
+        "--no-gps",
+        action="store_true",
+        help="run without a GPS device; pothole logging and geofencing wait for GPS",
+    )
     parser.add_argument("--camera-index", type=int, default=0, help="USB camera index")
     parser.add_argument("--host", default="0.0.0.0", help="dashboard network interface")
     parser.add_argument("--dashboard-port", type=int, default=5000, help="dashboard TCP port")
@@ -145,7 +158,11 @@ def main() -> None:
         voice.announce("Road impact detected. Location marked for the hazard map.")
 
     state.update_controls(features.snapshot())
-    gps = Sim808GpsService(port=args.gps_port, baudrate=args.gps_baudrate, mock=args.mock)
+    gps = Sim808GpsService(
+        port=args.gps_port,
+        baudrate=args.gps_baudrate,
+        mock=args.mock or args.mock_gps,
+    )
     hazards = HazardLog(args.database)
     pothole = PotholeService(features, gps, hazards, PotholeConfig.from_json(), on_hazard=record_hazard)
     alcohol = AlcoholService(features, AlcoholConfig.from_json(), on_status=update_alcohol)
@@ -161,17 +178,51 @@ def main() -> None:
     gps.add_fix_listener(lambda fix: state.update_gps(fix.as_dict()))
     gps.add_fix_listener(geofence.process_fix)
     app = create_app(state, features)
+    dashboard_server = None
 
     try:
         link.start()
-        gps.start()
+        if not args.no_gps:
+            try:
+                gps.start()
+            except (serial.SerialException, TimeoutError, RuntimeError, ValueError) as error:
+                # GPS is useful for hazard locations and geofencing, but an
+                # unpowered or miswired SIM808 must not take the parking,
+                # camera, ESP32 telemetry, and dashboard offline.
+                gps.stop()
+                state.update_runtime(
+                    {
+                        "mode": "simulation" if args.mock else "live",
+                        "message": "GPS unavailable; parking and camera remain active",
+                        "gps_status": "unavailable",
+                    }
+                )
+                LOGGER.error(
+                    "GPS unavailable (%s); continuing without GPS. "
+                    "Check SIM808 power/wiring, then restart buggy-assist.",
+                    error,
+                )
+        else:
+            LOGGER.warning("GPS disabled; pothole events will not be stored and geofencing is inactive")
         camera.start()
         LOGGER.info("camera source: %s", "synthetic" if camera_mock else f"USB camera index {args.camera_index}")
         LOGGER.info("dashboard at http://%s:%d", args.host, args.dashboard_port)
-        app.run(host=args.host, port=args.dashboard_port, debug=False, use_reloader=False)
+        # ``Flask.run`` blocks forever, which used to hide a fatal camera-worker
+        # error while the dashboard appeared healthy.  A one-second request loop
+        # keeps the HTTP server responsive and lets the process fail visibly so
+        # systemd can restart the complete, known-safe stack.
+        dashboard_server = make_server(args.host, args.dashboard_port, app)
+        dashboard_server.timeout = 1
+        while True:
+            camera_error = camera.fatal_error()
+            if camera_error:
+                raise RuntimeError("camera drowsiness worker stopped") from camera_error
+            dashboard_server.handle_request()
     except KeyboardInterrupt:
         LOGGER.info("stopping buggy intelligence layer")
     finally:
+        if dashboard_server:
+            dashboard_server.server_close()
         camera.stop()
         pothole.stop()
         alcohol.stop()

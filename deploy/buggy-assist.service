@@ -1,0 +1,18 @@
+[Unit]
+Description=Buggy Assist safety and dashboard stack
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/buggy-code
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/buggy-code/venv/bin/python /home/pi/buggy-code/main.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

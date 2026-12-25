@@ -14,6 +14,76 @@ source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 ```
 
+## Keeping the Pi and application reliable
+
+An abrupt Pi reboot is a hardware/power event, not a Python exception. For this
+project's Pi 5, USB camera, and ESP32-S3, use a regulated 5 V / 5 A USB-C PD
+supply (the official 27 W supply is suitable), an active cooler, and keep relay
+and motor power on their own supply with a shared ground only. Never power the
+Pi from the ESP32, relay board, or a motor buck converter.
+
+Install the included systemd unit so the application starts after a boot and is
+restarted if a worker exits unexpectedly:
+
+```bash
+sudo install -m 644 deploy/buggy-assist.service /etc/systemd/system/buggy-assist.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now buggy-assist
+sudo journalctl -u buggy-assist -f
+```
+
+The unit expects this repository at `/home/pi/buggy-code` and its Python
+environment at `venv`. Change `User`, `WorkingDirectory`, and `ExecStart` in
+the unit first if yours differs. The app now exits when its camera worker fails,
+which lets systemd restart the complete stack instead of leaving a misleading
+dashboard running.
+
+Enable persistent logs before the next unexpected reboot; otherwise the
+evidence is lost on restart:
+
+```bash
+sudo mkdir -p /var/log/journal
+sudo systemd-tmpfiles --create --prefix /var/log/journal
+sudo systemctl restart systemd-journald
+```
+
+After a reboot, inspect the prior boot with:
+
+```bash
+journalctl -b -1 -k -p warning..alert --no-pager
+journalctl -b -1 -u buggy-assist --no-pager
+```
+
+### Recover after reflashing
+
+Before relying on this path, push every code change to the configured GitHub
+remote. The current repository remote is shown by `git remote -v`.
+
+On a freshly flashed Pi OS image, install Git and virtual-environment support,
+then restore the project with one command:
+
+```bash
+sudo apt update
+sudo apt install -y git python3-venv
+git clone https://github.com/adheeb-vk/buggy-code.git ~/buggy-code
+cd ~/buggy-code
+bash scripts/setup-pi.sh --install-service
+sudo systemctl start buggy-assist
+```
+
+This installs Python dependencies, recreates `venv`, and restores the automatic
+restart service. The ESP32 firmware remains in the repository; flash it again
+only if the ESP32 itself was erased.
+
+For a buggy that can lose power without a clean shutdown, use `sudo raspi-config`
+and select **Performance Options → Overlay File System**. Select a read-only
+root filesystem and, once the build is stable, write-protect the boot partition.
+The operating system then runs with a RAM-backed writable layer, so abrupt power
+loss is far less likely to corrupt the SD card. This means edits, package
+updates, and the local `data/hazards.db` database are discarded at reboot. Keep
+hazards or other persistent data on a separate writable USB/SSD device, and
+disable the overlay temporarily whenever you update the project.
+
 ## Run the ESP32-S3 link without hardware
 
 ```bash
@@ -22,6 +92,22 @@ python3 services/esp32_link.py --mock --once
 
 The command prints one synthetic sensor JSON object and exits. To keep it
 running, omit `--once` and use `Ctrl-C` to stop it.
+
+## Spoken alerts
+
+Spoken alerts require the operating-system package `espeak-ng`; it is not a
+Python package and therefore is not installed by `requirements.txt`.
+
+```bash
+sudo apt update
+sudo apt install -y espeak-ng
+espeak-ng "Buggy voice test"
+```
+
+Use `--no-voice` only when intentionally disabling spoken alerts. If the
+SIM808 GPS module is unavailable, `main.py` now keeps the ESP32, parking,
+camera, and dashboard running; GPS-dependent geofencing and location logging
+remain unavailable until the module responds to an AT test.
 
 ## ESP32-S3 firmware
 
@@ -104,6 +190,18 @@ dtoverlay=uart0-pi5
 After the reboot, the GPS service uses `/dev/ttyAMA0`, which is UART0 on the
 GPIO header. Do not use `/dev/serial0` for this project: on the Pi 5 it is the
 dedicated debug UART.
+
+If `/dev/ttyAMA0` does not exist, the `dtoverlay=uart0-pi5` line has not been
+applied yet. Do not run the live GPS mode until you add the line and reboot.
+You can keep the rest of the buggy running during setup with either:
+
+```bash
+# Runs camera/ESP32 normally but uses development GPS coordinates.
+python main.py --mock-gps
+
+# Runs without GPS; pothole location logging and geofencing remain inactive.
+python main.py --no-gps
+```
 
 | SIM808 serial label | Raspberry Pi 5 GPIO header | Notes |
 | --- | --- | --- |
