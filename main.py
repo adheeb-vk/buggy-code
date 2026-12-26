@@ -68,6 +68,43 @@ def main() -> None:
         parser.error("--voice-volume must be 0..200 and --voice-word-gap must be non-negative")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
+    # USB serial numbers are assigned by connection order.  The ESP32 was
+    # previously at ttyACM0 but is currently the only ACM device at ttyACM1;
+    # keep the conventional default while recovering from that renumbering.
+    default_esp32_port = "/dev/ttyACM0"
+    if (
+        not args.mock
+        and args.esp32_port == default_esp32_port
+        and not Path(default_esp32_port).exists()
+    ):
+        acm_ports = sorted(Path("/dev").glob("ttyACM*"))
+        if len(acm_ports) == 1:
+            args.esp32_port = str(acm_ports[0])
+            LOGGER.warning(
+                "ESP32 default port %s is unavailable; using detected port %s",
+                default_esp32_port,
+                args.esp32_port,
+            )
+    default_camera_index = 0
+    default_camera_path = Path(f"/dev/video{default_camera_index}")
+    if (
+        not args.mock
+        and args.camera_index == default_camera_index
+        and not default_camera_path.exists()
+    ):
+        camera_indexes = sorted(
+            int(path.name.removeprefix("video"))
+            for path in Path("/dev").glob("video*")
+            if path.name.removeprefix("video").isdigit()
+        )
+        if camera_indexes:
+            args.camera_index = camera_indexes[0]
+            LOGGER.warning(
+                "camera default index %d is unavailable; using detected index %d",
+                default_camera_index,
+                args.camera_index,
+            )
+
     state = SharedState()
     state.update_runtime(
         {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import shutil
 import subprocess
@@ -34,6 +35,7 @@ class VoiceAssistant:
         self._volume = volume
         self._word_gap = word_gap
         self._command: str | None = None
+        self._player: str | None = None
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -48,9 +50,19 @@ class VoiceAssistant:
                 self._command_name,
             )
             return False
+        # Desktop Bluetooth devices are managed by PipeWire.  Calling eSpeak
+        # directly makes it use ALSA's default (often HDMI) instead, which
+        # leaves a connected Bluetooth speaker silent.  Generate WAV to stdout
+        # and let pw-play route it to the user's selected PipeWire sink.
+        self._player = shutil.which("pw-play")
         self._thread = threading.Thread(target=self._run, name="voice-assistant", daemon=True)
         self._thread.start()
-        LOGGER.info("voice alerts enabled with %s (%s)", self._command, self._voice)
+        LOGGER.info(
+            "voice alerts enabled with %s (%s)%s",
+            self._command,
+            self._voice,
+            " via PipeWire" if self._player else " via ALSA",
+        )
         return True
 
     def announce(self, message: str) -> None:
@@ -88,24 +100,52 @@ class VoiceAssistant:
             if message is None:
                 return
             try:
-                result = subprocess.run(
-                    [
-                        self._command,
-                        "-v", self._voice,
-                        "-s", str(self._speed),
-                        "-p", str(self._pitch),
-                        "-P", str(self._pitch_range),
-                        "-a", str(self._volume),
-                        "-g", str(self._word_gap),
-                        "-z",
-                        message,
-                    ],
-                    check=False,
-                    timeout=20,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                command = [
+                    self._command,
+                    "-v", self._voice,
+                    "-s", str(self._speed),
+                    "-p", str(self._pitch),
+                    "-P", str(self._pitch_range),
+                    "-a", str(self._volume),
+                    "-g", str(self._word_gap),
+                ]
+                if self._player:
+                    producer = subprocess.Popen(
+                        [*command, "--stdout", message],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                    assert producer.stdout is not None
+                    result = subprocess.run(
+                        [self._player, "-"],
+                        check=False,
+                        timeout=20,
+                        stdin=producer.stdout,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env={
+                            **os.environ,
+                            # System services do not inherit a desktop session
+                            # environment, even when they run as that user.
+                            "XDG_RUNTIME_DIR": os.environ.get(
+                                "XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"
+                            ),
+                        },
+                    )
+                    producer.stdout.close()
+                    _, producer_error = producer.communicate(timeout=5)
+                    if producer.returncode != 0:
+                        LOGGER.warning("speech generation failed: %s", producer_error.decode().strip())
+                else:
+                    result = subprocess.run(
+                        [*command, "-z", message],
+                        check=False,
+                        timeout=20,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
                 if result.returncode != 0:
                     LOGGER.warning(
                         "speech command exited with status %d: %s",
